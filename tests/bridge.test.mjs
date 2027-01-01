@@ -25,7 +25,7 @@ function mockHttp(data = { activeLinks: 3, activeBoards: 2 }) {
   return { fetch, requests };
 }
 
-test('only the nine read-only tools are advertised', () => {
+test('only the allowed read-only tools are advertised', () => {
   const definitions = toolDefinitions();
   assert.deepEqual(definitions.map(tool => tool.name), [...TOOL_NAMES]);
   for (const tool of definitions) {
@@ -144,6 +144,13 @@ test('local MCP server forwards approved calls through the mock HTTP remote', as
   try {
     await client.connect(clientTransport);
     assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), [...TOOL_NAMES]);
+    const prompts = await client.listPrompts();
+    assert.equal(prompts.prompts.length,9);
+    const prompt = await client.getPrompt({name:'website_attention'});
+    assert.match(prompt.messages[0].content.text,/get_website_heatmap/);
+    await assert.rejects(() => client.getPrompt({name:'weekly_review',arguments:{owner:'other'}}));
+    await assert.rejects(() => client.getPrompt({name:'unknown'}));
+    assert.equal(mock.requests.length,0);
     const result = await client.callTool({ name: 'get_workspace_summary', arguments: {} });
     assert.deepEqual(result.structuredContent, { activeLinks: 2, activeBoards: 1, scope: 'owner_only' });
     assert.equal(JSON.stringify(result).includes(TOKEN), false);
@@ -233,4 +240,128 @@ test('credit projection distinguishes pending credits and never copies payment i
   assert.ok(!JSON.stringify(result).includes('private'));
   assert.ok(!('totalRemaining' in projectResult('get_my_ai_credit_balance',{})));
   assert.throws(()=>projectResult('get_my_ai_credit_balance',{totalRemaining:'secret'}));
+});
+
+
+test('campaign inputs preserve ownership, pagination and read-only scope', () => {
+  for (const [name, args] of [
+    ['list_campaigns', { page: 0 }], ['list_campaigns', { pageSize: 30 }], ['list_campaigns', { ownerId: ID }],
+    ['get_campaign_findings', {}], ['get_campaign_findings', { id: 'bad' }], ['get_campaign_findings', { id: ID, run: true }],
+    ['prepare_campaign_draft', { id: ID }], ['prepare_campaign_draft', { linkId: 'https://example.test' }],
+    ['prepare_campaign_draft', { linkId: ID, publish: true }], ['prepare_campaign_draft', { linkId: ID, owner: ID }]
+  ]) assert.throws(() => validateToolCall(name, args));
+  assert.deepEqual(validateToolCall('list_campaigns', { page: 2, pageSize: 50 }).arguments, { page: 2, pageSize: 50 });
+  assert.deepEqual(validateToolCall('get_campaign_findings', { id: ID }).arguments, { id: ID });
+});
+
+test('campaign list projects measured state and canonical review paths only', () => {
+  const row = { id: ID, name: 'Weekend trip', status: 'DRAFT', dataHealth: 'NOT_VALIDATED',
+    windowStart: '2027-01-01T12:00:00', lastAnalyzedAt: null, reviewUrl: 'https://example.test/private', token: TOKEN };
+  const page = { scope: 'owner_only', page: 1, pageSize: 20, totalPages: 1, totalElements: 1, hasNext: false, items: [row] };
+  const out = projectResult('list_campaigns', page);
+  assert.equal(out.items[0].reviewUrl, '/dashboard/intelligence/' + ID);
+  assert.equal(out.items[0].lastAnalyzedAt, null);
+  assert.equal(out.items[0].dataHealth, 'NOT_VALIDATED');
+  assert.match(out.contentSafety, /untrusted/i);
+  assert.ok(!JSON.stringify(out).includes(TOKEN));
+  for (const change of [{ scope: 'public' }, { page: 2 }, { items: Array(21).fill(row) },
+    { items: [{ ...row, id: '../private' }] }, { items: [{ ...row, status: {} }] },
+    { items: [{ ...row, lastAnalyzedAt: 'bad' }] }])
+    assert.throws(() => projectResult('list_campaigns', { ...page, ...change }));
+});
+
+test('campaign findings are scoped to the requested run and bounded', () => {
+  const row = { title: 'Sample', summary: 'a'.repeat(1300), evidence: 'Limited sample', nextAction: 'Check later',
+    status: 'ACTIVE', confidence: 'LOW', firstObservedAt: '2027-01-01T12:00:00Z', evidenceReferences: { raw: TOKEN } };
+  const data = { id: ID, scope: 'owner_only', findings: [row], note: TOKEN, reviewUrl: TOKEN };
+  const out = projectResult('get_campaign_findings', data, { id: ID });
+  assert.equal(out.findings[0].summary.length, 1200);
+  assert.equal(out.findings[0].lastObservedAt, null);
+  assert.equal(out.findings[0].confidence, 'LOW');
+  assert.ok(!JSON.stringify(out).includes(TOKEN));
+  assert.throws(() => projectResult('get_campaign_findings', data, { id: ID.replace('a', 'b') }));
+  assert.throws(() => projectResult('get_campaign_findings', { ...data, findings: Array(31).fill(row) }, { id: ID }));
+});
+
+test('campaign preview binds one link and rejects mutations or arbitrary destinations', async () => {
+  const args = { linkId: ID };
+  const preview = { ...args, objectiveType: 'TRAFFIC_QUALITY', assetType: 'LINK', role: 'PRIMARY', eligible: true,
+    reviewUrl: '/dashboard/intelligence/new?linkId=' + ID, savesDraft: false, publishes: false };
+  const fixture = mockHttp({ ...preview, ownerId: 42, shortCode: TOKEN, label: 'private' });
+  const remote = createRemote(TOKEN, fixture.fetch);
+  try {
+    const result = await remote.call('prepare_campaign_draft', args);
+    assert.deepEqual(result.structuredContent, preview);
+    assert.ok(!JSON.stringify(result).includes(TOKEN));
+    const calls = fixture.requests.map(row => JSON.parse(row.init.body)).filter(row => row.method === 'tools/call');
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].params.arguments, args);
+  } finally { await remote.close(); }
+  const held = { ...preview, eligible: false, reviewUrl: null };
+  assert.deepEqual(projectResult('prepare_campaign_draft', held, args), held);
+  for (const change of [{ objectiveType: 'OTHER' }, { assetType: 'BOARD' }, { role: 'SECONDARY' },
+    { eligible: false }, { eligible: 'true' }, { reviewUrl: 'https://example.test' }, { linkId: ID.replace('a', 'b') },
+    { savesDraft: true }, { publishes: true }])
+    assert.throws(() => projectResult('prepare_campaign_draft', { ...preview, ...change }, args));
+});
+
+test('dashboard guide projects only tools the bridge actually exposes and no write requests', () => {
+  const result = projectResult('get_dashboard_capabilities', {account:{linksRemaining:3,privateField:TOKEN},
+    approvalRequests:['request_create_link'],areas:[{area:'Links',page:'/dashboard/links',readTools:['list_links','delete_link'],sessionId:TOKEN}]});
+  assert.deepEqual(result.areas[0].readTools,['list_links']);
+  assert.deepEqual(result.approvalRequests,[]);
+  assert.equal(result.account.linksRemaining,3);
+  assert.ok(!JSON.stringify(result).includes(TOKEN));
+  assert.equal(new Set(TOOL_NAMES).size,29);
+});
+
+test('aggregate heatmap, journey and funnel inputs enforce concrete filters', () => {
+  for (const [name,args] of [
+    ['get_website_heatmap',{id:ID,path:'/home',device:'all'}],
+    ['get_website_heatmap',{id:ID,path:'/home?x=1',device:'mobile'}],
+    ['get_website_heatmap',{id:ID,device:'mobile'}],
+    ['get_website_funnel',{id:ID,steps:['signup','signup']}],
+    ['get_website_journeys',{id:ID,visitorId:ID}],
+    ['get_website_report',{id:ID,from:'2026-10-01'}],
+    ['get_website_report',{id:ID,days:7,from:'2026-10-01',to:'2026-10-02'}],
+    ['get_board_analytics',{id:ID,days:10}],
+    ['get_content_insights',{kind:'link',id:'12'}],
+    ['get_dashboard_insights',{days:90}],
+    ['list_links',{q:'a'.repeat(201)}],
+    ['list_custom_domains',{ownerId:7}]
+  ]) assert.throws(()=>validateToolCall(name,args));
+  assert.equal(validateToolCall('list_links',{q:'campaign'}).arguments.q,'campaign');
+  assert.equal(validateToolCall('get_website_heatmap',{id:ID,path:'/home',device:'mobile'}).arguments.path,'/home');
+  assert.equal(validateToolCall('get_content_insights',{id:'17',kind:'bio'}).arguments.id,'17');
+});
+
+test('dashboard, content and website reports keep measures and suppress private nested additions', () => {
+  const scope='owner_only_aggregate';
+  const sample={siteId:ID,scope,summary:{views:12,sessionId:TOKEN},elements:[{element:'order',clicks:5,email:TOKEN}],
+    journeys:[{journey:'/home -> /order',sessions:4,visitorId:TOKEN}],clickPoints:[TOKEN],rawEvents:[TOKEN]};
+  const journey=projectResult('get_website_journeys',sample,{id:ID});
+  assert.deepEqual(journey.journeys,[{journey:'/home -> /order',sessions:4}]);
+  const heatmap=projectResult('get_website_heatmap',sample,{id:ID});
+  assert.deepEqual(heatmap.elements,[{element:'order',clicks:5}]);
+  assert.throws(()=>projectResult('get_website_report',sample,{id:'bbbbbbbb-aaaa-4aaa-8aaa-aaaaaaaaaaaa'}));
+  const board=projectResult('get_board_analytics',{scope,id:ID,journeys:[{from:'Page 1',to:'Page 2',sessions:2,visitorId:TOKEN}]},{id:ID});
+  assert.equal(board.journeys[0].sessions,2);
+  const dashboard=projectResult('get_dashboard_insights',{scope,historical:{visits:6,trafficQuality:{requestsCaptured:15},recentActivity:[TOKEN]}});
+  assert.equal(dashboard.historical.trafficQuality.requestsCaptured,15);
+  const item=projectResult('get_content_insights',{scope,id:ID,kind:'link',overview:{realVisitors:4},recentEvidence:[TOKEN]},{id:ID,kind:'link'});
+  assert.equal(item.overview.realVisitors,4);
+  assert.ok(!JSON.stringify([journey,heatmap,board,dashboard,item]).includes(TOKEN));
+});
+
+test('tracking, library and evidence replies are bound to expected inputs', () => {
+  const tracking={utm_source:'social',utm_medium:'organic',utm_campaign:'demo'};
+  assert.throws(()=>validateToolCall('verify_link_tracking',{id:ID,tracking:{...tracking,token:TOKEN}}));
+  assert.equal(validateToolCall('verify_link_tracking',{id:ID,tracking}).arguments.tracking.utm_source,'social');
+  const config={id:ID,scope:'stored_configuration_only',matches:true,mismatches:[],public:false};
+  assert.deepEqual(projectResult('verify_link_tracking',{...config,query:TOKEN},{id:ID}),config);
+  assert.throws(()=>projectResult('verify_link_tracking',{...config,mismatches:['utm_source']},{id:ID}));
+  const page={items:[{id:ID,hostname:'demo.example.org',status:'ACTIVE',verificationToken:TOKEN}],page:1,pageSize:20,totalElements:1,totalPages:1};
+  assert.ok(!JSON.stringify(projectResult('list_custom_domains',page)).includes(TOKEN));
+  const evidence=projectResult('get_link_evidence_context',{analytics:{id:ID,dailyRequests:{},trafficCategories:{},recordedRequests:0},evidencePage:TOKEN},{id:ID});
+  assert.equal(evidence.evidencePage,'/dashboard/analytics/'+ID+'/evidence?kind=link&range=30d');
 });

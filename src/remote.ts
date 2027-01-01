@@ -110,7 +110,7 @@ export function createRemote(token: string, fetchImpl: FetchLike = globalThis.fe
         const firstText = blocks.find((item): item is { type: 'text'; text: string } => Boolean(item) && typeof item === 'object'
           && (item as Record<string, unknown>).type === 'text' && typeof (item as Record<string, unknown>).text === 'string');
         const data = result.structuredContent ?? JSON.parse(firstText?.text || 'null');
-        const projected = projectResult(input.name, data);
+        const projected = projectResult(input.name, data, input.arguments);
         return { content: [{ type: 'text', text: JSON.stringify(projected) }], structuredContent: projected, isError: false };
       } catch (error) {
         if (error instanceof SafeRemoteError) throw error;

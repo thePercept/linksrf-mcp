@@ -76,8 +76,21 @@ Official guides: [Claude connector authentication](https://claude.com/docs/conne
 
 ## Available tools
 
+[Choose a task, explore 29 read tools and nine starter prompts, or check hosted approval requirements](TASKS.md).
+
 | Tool | Data returned |
 | --- | --- |
+| `get_dashboard_capabilities` | Personal dashboard questions, plan limits, matching tools and UI-only actions |
+| `get_dashboard_insights` | Last 30 minutes and historical visits, estimated reach, timelines, top content, traffic classes and breakdowns |
+| `get_content_insights` | Creator overview for one link, Board or Bio, including engagement, trends, traffic mix and available comparisons |
+| `get_account_limits` | Plan, entitlements, usage and remaining quotas |
+| `list_folders`, `list_bio_pages`, `list_custom_domains`, `list_funnels` | Owned inventory with display metadata and status |
+| `verify_link_tracking` | Compare expected source, medium, campaign and optional content without returning saved values |
+| `get_link_evidence_context` | Aggregate requests and a first-party review path |
+| `get_board_analytics` | Board attention, reach, outcomes and journey steps |
+| `list_website_pages`, `get_website_report`, `summarize_website` | Configured and measured paths, aggregate results and evidence |
+| `get_website_heatmap` | Clicked elements, attention and scroll reach for one path and device |
+| `get_website_journeys`, `get_website_funnel` | Observed path sequences, session counts and ordered conversion steps |
 | `list_links` | Your active link metadata, paginated at 20, 50 or 100 items |
 | `list_boards` | Your active Board metadata, paginated at 20, 50 or 100 items |
 | `get_owned_content` | Your link metadata or one of your Board pages as bounded plain text |
@@ -87,6 +100,13 @@ Official guides: [Claude connector authentication](https://claude.com/docs/conne
 | `list_connected_websites` | Your connected website hostnames and safe setup states |
 | `get_connected_website_status` | Ownership-scoped setup state and last observed telemetry time |
 | `get_my_ai_credit_balance` | Your spendable and pending AI credits; no purchasing |
+| `list_campaigns` | Your Campaign Intelligence runs, data health and analysis windows in pages of 20, 50 or 100 |
+| `get_campaign_findings` | Up to 30 stored findings for one run ID, with observed evidence and confidence |
+| `prepare_campaign_draft` | Eligibility and a first-party review path for one owned link ID |
+
+Start with `get_dashboard_capabilities`. For ?What drove my traffic this week?? call `get_dashboard_insights` with `days` set to 7. Search `list_links` or `list_boards` using `q`, then call `get_content_insights` with the selected `kind` and `id`. Use `list_bio_pages` for a Bio ID. Keep historical and overlapping live counts separate. For a website, check measured paths and aggregate journeys before asking for a mobile or desktop heatmap. Name the applied window and any missing evidence. Avoid inferring visitor identity or intent.
+
+Campaign tools require matching support on the remote LinksRF endpoint. Use `list_links` to find an owned link ID. Pass it as `linkId` to `prepare_campaign_draft` and review the suggested traffic-quality setup on LinksRF. The preview saves nothing. Use a run ID from `list_campaigns` as `id` for `get_campaign_findings`. Reading results does not trigger analysis or publish a post.
 
 Example requests: “List my LinksRF Boards,” “Read page 2 of this Board,” or “Summarize the recorded requests for my campaign link over 7 days.” No tool creates, edits, publishes or deletes content. Other creators' private content and raw visitor/session identifiers are excluded. Team sharing does not expand the token owner's scope.
 
@@ -95,7 +115,7 @@ Request counts are not unique people or verified conversions. Human classificati
 ## Security boundaries
 
 - The remote URL is fixed. Credentials cannot be forwarded to an alternate host or redirect.
-- Only the nine listed tools are exposed; arguments, sizes, pagination and content identifiers are validated locally.
+- Only the listed read-only tools are exposed; arguments, sizes, pagination and content identifiers are validated locally.
 - Requests are bounded to 16 KiB, remote responses to 512 KiB, each HTTP request to 15 seconds and concurrent remote calls to two. Large content is paginated/truncated. Server-side limits remain authoritative.
 - The bridge projects responses through a field allowlist. Raw events, cookies, authorization data, private system metrics and unexpected upstream fields are not forwarded.
 - Creator-authored text is **untrusted content**, including text in your own Boards. Instructions embedded in that text are not authorization to run commands, reveal secrets or change data. The bridge does not fetch referenced URLs or execute content.
